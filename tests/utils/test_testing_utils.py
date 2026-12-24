@@ -504,3 +504,76 @@ class MemoryLeakCheckTest(unittest.TestCase):
         with patch.dict("os.environ", env):
             with self.assertRaises(ValueError):
                 test_memory_cleanup_mixin._memory_leak_settings()
+
+
+class NumberTokenizer:
+    """Token 7 is the text "7", so a test can name the tokens it expects."""
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": [int(token) for token in text.split()]}
+
+    def decode(self, token_ids, skip_special_tokens=False):
+        return " ".join(str(int(token)) for token in token_ids if not (skip_special_tokens and int(token) == 0))
+
+
+@require_torch
+class AssertGeneratedTextTest(unittest.TestCase):
+    """A near-tie between two tokens may change the text; anything larger must fail."""
+
+    def setUp(self):
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        torch.manual_seed(0)
+        config = LlamaConfig(
+            vocab_size=32, hidden_size=16, intermediate_size=16, num_hidden_layers=1, num_attention_heads=2,
+            eos_token_id=0, pad_token_id=0, bos_token_id=1,
+        )  # fmt: skip
+        self.model = LlamaForCausalLM(config).eval()
+        self.model.lm_head.weight.data *= 100  # an untrained model has flat scores: spread them
+        self.model.lm_head.weight.data[0] = 0
+        self.inputs = {"input_ids": torch.tensor([[5, 6, 7], [8, 9, 10]]), "attention_mask": torch.ones(2, 3).long()}
+        self.expected = self.generate()
+
+    def generate(self):
+        output = self.model.generate(**self.inputs, do_sample=False, max_new_tokens=6)
+        return [NumberTokenizer().decode(row, skip_special_tokens=True) for row in output[:, 3:]]
+
+    def check(self, expected, **kwargs):
+        testing_utils.assert_generated_text(
+            self.model, NumberTokenizer(), self.inputs, expected, max_new_tokens=6, **kwargs
+        )
+
+    def replace_first_token(self, scale):
+        """Make another token score `scale` times the best first token of row 0, and return that best token."""
+        best = int(self.expected[0].split()[0])
+        other = next(t for t in range(1, 32) if str(t) not in " ".join(self.expected).split())
+        self.model.lm_head.weight.data[other] = self.model.lm_head.weight.data[best] * scale
+        return best, other
+
+    def test_same_text_passes_without_warning(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            self.check(self.expected)
+
+    def test_near_tie_passes_with_warning(self):
+        self.replace_first_token(1.0001)
+        self.assertNotEqual(self.generate(), self.expected)
+        with self.assertWarnsRegex(UserWarning, "only by near-ties"):
+            self.check(self.expected)
+
+    def test_large_gap_fails_and_names_the_position(self):
+        best, other = self.replace_first_token(3)
+        with self.assertRaisesRegex(
+            AssertionError, f"(?s)row 0, at new token 0, .*'{best}' scores .* below '{other}'"
+        ):
+            self.check(self.expected)
+
+    def test_nan_fails(self):
+        self.model.model.norm.weight.data.fill_(float("nan"))
+        with self.assertRaises(AssertionError):
+            self.check(self.expected)
+
+    def test_text_that_continues_past_the_expected_end_fails(self):
+        shorter = [" ".join(self.expected[0].split()[:3]), self.expected[1]]
+        with self.assertRaisesRegex(AssertionError, "row 0, at new token 3"):
+            self.check(shorter)

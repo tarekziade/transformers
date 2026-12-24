@@ -36,6 +36,7 @@ import time
 import traceback
 import types
 import unittest
+import warnings
 from collections import UserDict, defaultdict
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -5550,3 +5551,92 @@ def record_ci_source_deps_by_file() -> None:
             json.dump(out, f, indent=2)
     except OSError:
         pass
+
+
+def assert_generated_text(model, tokenizer, inputs, expected_text, max_new_tokens, margin=0.25, **generate_kwargs):
+    """
+    Assert that greedy generation returns `expected_text`, accepting a different text only when it comes from a near-tie.
+
+    Two tokens often score almost the same, so another GPU, dtype or kernel can pick the other one, and every token
+    after it changes too. When the text differs, this runs `generate` once more with the expected tokens forced, and
+    checks that each of them scores within `margin` of the best token at its step. A near-tie passes with a warning.
+    A larger gap fails, with the position and both tokens.
+
+    It is less strict than comparing the text: a bug that only moves the scores by less than `margin` passes. Keep a
+    comparison of the logits next to it.
+
+    Args:
+        model: The model, already on its device.
+        tokenizer: The tokenizer or processor that decodes the output.
+        inputs (`dict`): What to pass to `generate`, on the device of the model.
+        expected_text (`str` or `list[str]`): The generated part only, without the prompt, one text per row.
+        max_new_tokens (`int`): Passed to `generate`.
+        margin (`float`, *optional*, defaults to 0.25): Largest accepted difference between two raw logits.
+        generate_kwargs: More arguments for `generate`.
+    """
+    from transformers import LogitsProcessor, LogitsProcessorList
+
+    expected_texts = [expected_text] if isinstance(expected_text, str) else list(expected_text)
+    tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
+    generate_kwargs = {
+        **generate_kwargs,
+        "do_sample": False,
+        "max_new_tokens": max_new_tokens,
+        "return_dict_in_generate": True,
+        "output_logits": True,
+    }
+
+    def decode(token_ids):
+        return tokenizer.decode(token_ids, skip_special_tokens=True)
+
+    output = model.generate(**inputs, **generate_kwargs)
+    actual_texts = [decode(row) for row in output.sequences[:, output.sequences.shape[1] - len(output.logits) :]]
+    if actual_texts == expected_texts:
+        return
+    difference = f"\nExpected: {expected_texts}\nActual:   {actual_texts}"
+    if len(actual_texts) != len(expected_texts):
+        raise AssertionError(f"Expected {len(expected_texts)} texts, got {len(actual_texts)}.{difference}")
+
+    eos = model.generation_config.eos_token_id
+    eos = eos[0] if isinstance(eos, (list, tuple)) else eos
+    forced = []
+    for text in expected_texts:
+        token_ids = list(tokenizer(text, add_special_tokens=False)["input_ids"])
+        if decode(token_ids) != text or len(token_ids) > max_new_tokens:
+            raise AssertionError(
+                f"The text differs, and the expected text can't be turned back into tokens.{difference}"
+            )
+        if len(token_ids) < max_new_tokens and eos is not None:
+            token_ids.append(eos)  # a shorter text means that the model stopped there
+        forced.append(token_ids)
+
+    class ForceTokens(LogitsProcessor):
+        step = 0
+
+        def __call__(self, input_ids, scores):
+            scores = torch.full_like(scores, -float("inf"))
+            for row, token_ids in enumerate(forced):
+                scores[row, token_ids[min(self.step, len(token_ids) - 1)]] = 0
+            self.step += 1
+            return scores
+
+    steps = max(map(len, forced))
+    generate_kwargs.update(max_new_tokens=steps, logits_processor=LogitsProcessorList([ForceTokens()]))
+    logits = model.generate(**inputs, **generate_kwargs).logits
+    largest_gap = 0.0
+    for row, token_ids in enumerate(forced):
+        for step, token_id in enumerate(token_ids):
+            scores = logits[step][row].float()
+            best = scores.argmax().item()
+            gap = (scores[best] - scores[token_id]).item()
+            if not gap <= margin:  # also catches NaN
+                raise AssertionError(
+                    f"The generated text differs by more than a near-tie. In row {row}, at new token {step}, the expected "
+                    f"token {tokenizer.decode([token_id])!r} scores {gap:.3f} below {tokenizer.decode([best])!r} "
+                    f"(accepted: {margin}).{difference}"
+                )
+            largest_gap = max(largest_gap, gap)
+    warnings.warn(
+        f"The generated text differs from the expected one, but only by near-ties (largest gap {largest_gap:.3f}, "
+        f"accepted: {margin}).{difference}"
+    )
